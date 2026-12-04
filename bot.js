@@ -1,0 +1,826 @@
+// ROCK — auto-bot de WhatsApp de Daniel.
+//
+// Se vincula a la PROPIA cuenta de Daniel como dispositivo vinculado
+// (librería Baileys, vía NO oficial) y responde desde su número SOLO
+// donde Daniel lo activa con «Rock, actívate». Toda la decisión vive
+// en logica.js; este archivo solo conecta WhatsApp con esa lógica.
+//
+// Vinculación: por código de emparejamiento de 8 dígitos (sin QR).
+// La sesión se guarda en la carpeta «auth» de este proyecto.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import pino from 'pino';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  downloadMediaMessage,
+  Browsers,
+} from '@whiskeysockets/baileys';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+
+import {
+  BASE_DIR,
+  WA_NUMBER,
+  GITHUB_TOKEN,
+  GITHUB_REPO,
+  ROCK_BACKUP_KEY,
+} from './config.js';
+import { GestorRespaldo } from './respaldo.js';
+import { iniciarServidorWeb } from './servidor-web.js';
+import { LogicaRock } from './logica.js';
+import { guardarRelevo } from './relevo.js';
+import { runPipeline, resumirConversacion, MENSAJE_ERROR } from './cerebro.js';
+import { consultarClima } from './clima.js';
+import {
+  GestorRecordatorios,
+  horaLegible,
+} from './recordatorios.js';
+import { animoDelTexto, tocaSticker, rutaSticker } from './stickers.js';
+import { normalizarJid, normalizarTexto, jidUsuario } from './util.js';
+
+const AUTH_DIR = path.join(BASE_DIR, 'auth');
+const LOG_PATH = path.join(BASE_DIR, 'bot.log');
+const DIR_DIRECTORIO = path.join(BASE_DIR, 'directorio.json');
+const ARRANQUE = Date.now();
+
+function log(linea) {
+  const s = `[${new Date().toISOString()}] ${linea}`;
+  console.log(s);
+  try {
+    fs.appendFileSync(LOG_PATH, `${s}\n`);
+  } catch {
+    // Si el registro falla, la consola sigue siendo el registro.
+  }
+}
+
+// ---------- Directorio de chats y contactos (para «dile a…») ----------
+class Directorio {
+  constructor(ruta = DIR_DIRECTORIO) {
+    this.ruta = ruta;
+    this.entradas = new Map();
+    try {
+      const datos = JSON.parse(fs.readFileSync(ruta, 'utf8'));
+      for (const [jid, nombre] of Object.entries(datos)) {
+        if (nombre) this.entradas.set(jid, nombre);
+      }
+    } catch {
+      // Sin directorio todavía.
+    }
+  }
+
+  registrar(jid, nombre) {
+    if (!jid || !nombre) return;
+    const limpio = String(nombre).trim();
+    if (!limpio || this.entradas.get(jid) === limpio) return;
+    this.entradas.set(jid, limpio);
+    try {
+      const tmp = `${this.ruta}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify(Object.fromEntries(this.entradas), null, 2),
+        'utf8',
+      );
+      fs.renameSync(tmp, this.ruta);
+    } catch {
+      // El directorio sigue en memoria.
+    }
+  }
+
+  nombreDe(jid) {
+    return this.entradas.get(normalizarJid(jid)) || '';
+  }
+
+  lista() {
+    return [...this.entradas.entries()].map(([jid, nombre]) => ({
+      jid,
+      nombre,
+    }));
+  }
+}
+
+const directorio = new Directorio();
+// Respaldo cifrado de la sesión en GitHub (en Render la carpeta
+// «auth» es efímera). Sin sus variables, avisa y funciona sin él.
+const respaldo = new GestorRespaldo({
+  repo: GITHUB_REPO,
+  token: GITHUB_TOKEN,
+  clave: ROCK_BACKUP_KEY,
+  log,
+});
+const logica = new LogicaRock({ directorio: () => directorio.lista() });
+const recordatorios = new GestorRecordatorios();
+const ultimosStickers = new Map();
+
+let sock = null;
+let codigoEnCurso = false;
+let codigoEntregado = false;
+let intentosReconexion = 0;
+// Estado para la página web (servidor-web.js) y para el respaldo.
+let vinculado = false;
+let codigoVigente = null;
+let codigoGeneradoEn = null;
+let habiaSesionAlArrancar = false;
+const propiosJids = new Set();
+const idsVistos = new Set();
+
+function yaRegistrado() {
+  try {
+    const creds = JSON.parse(
+      fs.readFileSync(path.join(AUTH_DIR, 'creds.json'), 'utf8'),
+    );
+    return !!creds.registered;
+  } catch {
+    return false;
+  }
+}
+
+function registrarPropios() {
+  propiosJids.clear();
+  if (sock?.user?.id) propiosJids.add(normalizarJid(sock.user.id));
+  if (sock?.user?.lid) propiosJids.add(normalizarJid(sock.user.lid));
+  if (WA_NUMBER) propiosJids.add(`${WA_NUMBER}@s.whatsapp.net`);
+}
+
+function chatPropioJid() {
+  if (sock?.user?.id) return normalizarJid(sock.user.id);
+  return WA_NUMBER ? `${WA_NUMBER}@s.whatsapp.net` : '';
+}
+
+function recordarId(id) {
+  if (!id) return true;
+  if (idsVistos.has(id)) return false;
+  idsVistos.add(id);
+  if (idsVistos.size > 2000) {
+    const it = idsVistos.values();
+    for (let i = 0; i < 500; i++) idsVistos.delete(it.next().value);
+  }
+  return true;
+}
+
+// ---------- Extracción de texto y contexto ----------
+function desenvolver(m) {
+  let actual = m;
+  for (let i = 0; i < 5 && actual && typeof actual === 'object'; i++) {
+    const interno =
+      actual.ephemeralMessage?.message ||
+      actual.viewOnceMessage?.message ||
+      actual.viewOnceMessageV2?.message ||
+      actual.documentWithCaptionMessage?.message;
+    if (!interno) break;
+    actual = interno;
+  }
+  return actual;
+}
+
+function extraerTexto(msg) {
+  const m = desenvolver(msg.message);
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    ''
+  );
+}
+
+function extraerContexto(msg) {
+  const m = desenvolver(msg.message);
+  const parte =
+    m?.extendedTextMessage ||
+    m?.imageMessage ||
+    m?.videoMessage ||
+    m?.documentMessage ||
+    m?.audioMessage ||
+    null;
+  return parte?.contextInfo || {};
+}
+
+function extraerAdjuntos(msg) {
+  const m = desenvolver(msg.message);
+  const tipos = [
+    ['imageMessage', 'imagen'],
+    ['videoMessage', 'video'],
+    ['audioMessage', 'audio'],
+    ['documentMessage', 'documento'],
+    ['stickerMessage', 'sticker'],
+  ];
+  const out = [];
+  for (const [clave, nombre] of tipos) {
+    if (m?.[clave]) {
+      out.push({ tipo: nombre, nombre: m[clave].fileName || nombre, url: '' });
+    }
+  }
+  return out;
+}
+
+function construirEvento(msg) {
+  const jid = msg.key.remoteJid;
+  const ctx = extraerContexto(msg);
+  const mencionados = (ctx.mentionedJid || []).map(normalizarJid);
+  const citadoJid = ctx.participant ? normalizarJid(ctx.participant) : '';
+  const texto = extraerTexto(msg);
+  const autorJid = msg.key.fromMe
+    ? chatPropioJid()
+    : normalizarJid(msg.key.participant || jid);
+  return {
+    id: msg.key.id,
+    jid,
+    esGrupo: jid.endsWith('@g.us'),
+    esChatPropio: propiosJids.has(normalizarJid(jid)),
+    fromMe: !!msg.key.fromMe,
+    autor: msg.key.fromMe ? 'Daniel' : msg.pushName || autorJid,
+    autorNombre: msg.pushName || '',
+    autorJid,
+    texto,
+    ts: Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
+    mencionadoBot: mencionados.some((j) => propiosJids.has(j)),
+    respondeABot: !!citadoJid && propiosJids.has(citadoJid),
+    dirigidoARock: /^\s*rock\b/i.test(texto),
+    citadoAutorJid: citadoJid || '',
+    citadoAutorNombre: citadoJid ? directorio.nombreDe(citadoJid) : '',
+    adjuntos: extraerAdjuntos(msg),
+  };
+}
+
+// ---------- Envíos (siempre tras «escribiendo…» y una espera breve) ----------
+async function enviar(jid, texto) {
+  const { espera_min_ms, espera_max_ms } = logica.estado;
+  const espera =
+    espera_min_ms +
+    Math.random() * Math.max(0, espera_max_ms - espera_min_ms);
+  try {
+    await sock.sendPresenceUpdate('composing', jid);
+  } catch {
+    // La presencia es un adorno: si falla, se envía igual.
+  }
+  await new Promise((r) => setTimeout(r, espera));
+  try {
+    await sock.sendPresenceUpdate('paused', jid);
+  } catch {
+    // Igual que arriba.
+  }
+  await sock.sendMessage(jid, { text: texto });
+  logica.registrarPropio(jid, texto);
+  log(`✉️ Enviado a ${jid}: «${texto.slice(0, 120)}»`);
+}
+
+async function enviarSticker(jid, animo) {
+  const ruta = rutaSticker(animo);
+  if (!ruta) return;
+  await sock.sendMessage(jid, { sticker: fs.readFileSync(ruta) });
+  ultimosStickers.set(jid, Date.now());
+  logica.registrarPropio(jid, `[sticker ${animo}]`);
+  log(`🎟️ Sticker «${animo}» enviado a ${jid}`);
+}
+
+async function quizaSticker(jid, textoEntrante, textoRespuesta) {
+  const animo = animoDelTexto(textoEntrante) || animoDelTexto(textoRespuesta);
+  const elegido = tocaSticker({
+    animo,
+    jid,
+    ultimos: ultimosStickers,
+    ahoraMs: Date.now(),
+  });
+  if (elegido) {
+    try {
+      await enviarSticker(jid, elegido);
+    } catch (e) {
+      log(`⚠️ No se pudo enviar el sticker: ${e.message}`);
+    }
+  }
+}
+
+// ---------- «Haz sticker»: descargar la foto y convertirla ----------
+function mensajeCitadoComoDescargable(msg) {
+  const ctx = extraerContexto(msg);
+  if (ctx.quotedMessage?.imageMessage) {
+    return {
+      key: {
+        remoteJid: msg.key.remoteJid,
+        id: ctx.stanzaId,
+        participant: ctx.participant,
+      },
+      message: ctx.quotedMessage,
+    };
+  }
+  const propio = desenvolver(msg.message);
+  if (propio?.imageMessage) return msg;
+  return null;
+}
+
+function convertirASticker(entrada, salida) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        entrada,
+        '-vf',
+        'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+        '-c:v',
+        'libwebp',
+        '-q:v',
+        '80',
+        '-frames:v',
+        '1',
+        salida,
+      ],
+      { timeout: 30000 },
+      (err) => (err ? reject(err) : resolve()),
+    );
+  });
+}
+
+async function ejecutarHazSticker(msg, jid) {
+  const descargable = mensajeCitadoComoDescargable(msg);
+  if (!descargable) {
+    await enviar(
+      jid,
+      'Respóndeme a una foto con «Rock, haz sticker» y te la convierto 📸',
+    );
+    return;
+  }
+  const buffer = await downloadMediaMessage(descargable, 'buffer', {}, {
+    logger: pino({ level: 'silent' }),
+    reuploadRequest: sock.updateMediaMessage,
+  });
+  const sello = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const entrada = path.join(os.tmpdir(), `rock-sticker-${sello}.bin`);
+  const salida = path.join(os.tmpdir(), `rock-sticker-${sello}.webp`);
+  try {
+    fs.writeFileSync(entrada, buffer);
+    await convertirASticker(entrada, salida);
+    await sock.sendMessage(jid, { sticker: fs.readFileSync(salida) });
+    logica.registrarPropio(jid, '[sticker creado desde una foto]');
+    log(`🎟️ Sticker creado desde foto y enviado a ${jid}`);
+  } finally {
+    fs.rmSync(entrada, { force: true });
+    fs.rmSync(salida, { force: true });
+  }
+}
+
+// ---------- «Investiga este grupo» ----------
+async function ejecutarInvestigacion(jid) {
+  const meta = await sock.groupMetadata(jid);
+  const encontradas = [];
+  for (const p of meta.participants || []) {
+    const nombreDir = directorio.nombreDe(p.id);
+    if (logica.esIA(p.id)) {
+      encontradas.push({
+        jid: p.id,
+        nombre: logica.nombreIA(p.id) || nombreDir || jidUsuario(p.id),
+      });
+    } else if (nombreDir && normalizarTexto(nombreDir) === 'meta ai') {
+      logica.registrarIA(p.id, nombreDir);
+      encontradas.push({ jid: p.id, nombre: nombreDir });
+    }
+  }
+  const activo = logica.chatActivo(jid);
+  const destino = activo ? jid : chatPropioJid() || jid;
+  const reporte = encontradas.length
+    ? `🔎 Revisé el grupo «${meta.subject}»: encontré ${encontradas.length} IA: ${encontradas.map((e) => e.nombre).join(', ')}.`
+    : `🔎 Revisé el grupo «${meta.subject}»: no veo ningún bot conocido.`;
+  await enviar(destino, reporte);
+  log(
+    `🔎 Investigación en ${jid}: ${encontradas.length} IA encontrada(s); reporte a ${destino}.`,
+  );
+  if (activo) {
+    for (const e of encontradas) {
+      if (logica._saludoIAPermitido(jid, e.jid)) {
+        logica._marcarSaludoIA(jid, e.jid);
+        await enviar(jid, `¡Hola, ${e.nombre}! 🤖✌️`);
+      }
+    }
+  }
+}
+
+// ---------- Manejo de mensajes ----------
+const TIPOS_CON_RESPUESTA = new Set([
+  'responder',
+  'contenido',
+  'clima',
+  'resumen',
+  'recordatorio',
+  'saludar-ia',
+]);
+
+async function manejarMensaje(msg) {
+  const jid = msg.key.remoteJid;
+  if (
+    !jid ||
+    jid === 'status@broadcast' ||
+    jid.endsWith('@newsletter') ||
+    jid.endsWith('@broadcast')
+  ) {
+    return;
+  }
+  if (!recordarId(msg.key.id)) return;
+  const tsMs = Number(msg.messageTimestamp) * 1000;
+  if (tsMs && tsMs < ARRANQUE - 120_000) return; // Historial de la sync.
+
+  const ev = construirEvento(msg);
+  if (!ev.texto && ev.adjuntos.length === 0) return;
+
+  // El directorio aprende nombres de quien escribe.
+  if (!ev.fromMe && ev.autorNombre) {
+    directorio.registrar(ev.autorJid || jid, ev.autorNombre);
+  }
+
+  const accion = logica.decidir(ev);
+  log(
+    `📩 ${jid} · ${ev.fromMe ? 'dueño' : ev.autor} · «${(ev.texto || '').slice(0, 80)}» → ${accion.tipo}${accion.motivo ? ` (${accion.motivo})` : ''}`,
+  );
+
+  try {
+    switch (accion.tipo) {
+      case 'saludar':
+      case 'dormir':
+      case 'confirmar':
+      case 'estado':
+      case 'preguntar':
+      case 'saludar-ia':
+        await enviar(jid, accion.texto);
+        break;
+      case 'relevo': {
+        const mensajes = logica.memoria.obtener(jid);
+        const ruta = guardarRelevo(jid, mensajes);
+        log(`📤 Relevo guardado: ${ruta} (${mensajes.length} mensajes)`);
+        await enviar(jid, 'Información pasada ✔');
+        break;
+      }
+      case 'dile-a': {
+        try {
+          await enviar(accion.destinoJid, accion.textoAEnviar);
+          log(
+            `📨 DILE-A ejecutado → ${accion.destinoNombre} (${accion.destinoJid}): «${accion.textoAEnviar}»`,
+          );
+          await enviar(jid, accion.textoConfirmacion);
+        } catch (e) {
+          log(`⚠️ DILE-A falló hacia ${accion.destinoJid}: ${e.message}`);
+          await enviar(
+            jid,
+            `No pude enviarle el mensaje a ${accion.destinoNombre} ⚠️`,
+          );
+        }
+        break;
+      }
+      case 'investigar':
+        await ejecutarInvestigacion(jid);
+        break;
+      case 'recordatorio': {
+        const rec = recordatorios.agregar({
+          jid,
+          cuandoMs: accion.cuandoMs,
+          texto: accion.textoRecordatorio,
+          creadoPor: ev.autor,
+        });
+        log(`⏰ Recordatorio creado para ${jid}: ${rec.cuando} · «${rec.texto}»`);
+        await enviar(
+          jid,
+          `Hecho ✔ A las ${horaLegible(accion.cuandoMs)} te recuerdo: ${accion.textoRecordatorio}`,
+        );
+        break;
+      }
+      case 'clima': {
+        let texto;
+        try {
+          texto = await consultarClima(accion.lugar);
+        } catch {
+          texto = 'No pude consultar el clima ahora mismo 🌦️ Intenta en un ratito.';
+        }
+        await enviar(jid, texto);
+        break;
+      }
+      case 'resumen': {
+        const mensajes = logica.memoria.obtener(jid);
+        if (mensajes.length < 3) {
+          await enviar(
+            jid,
+            'Todavía no tengo casi nada guardado de este chat para resumir 🤔',
+          );
+        } else {
+          let texto;
+          try {
+            texto = await resumirConversacion(mensajes.slice(-40));
+          } catch {
+            texto = MENSAJE_ERROR;
+          }
+          await enviar(jid, texto);
+        }
+        break;
+      }
+      case 'haz-sticker':
+        await ejecutarHazSticker(msg, jid);
+        break;
+      case 'contenido':
+        await enviar(jid, accion.texto);
+        await quizaSticker(jid, ev.texto, accion.texto);
+        break;
+      case 'responder': {
+        const contexto = logica.memoria
+          .recientes(jid, (logica.estado.contexto_mensajes || 12) + 1)
+          .slice(0, -1); // Sin el mensaje actual: va aparte como «nuevo».
+        let respuesta;
+        try {
+          respuesta = await runPipeline(ev.texto, {
+            contexto,
+            autor: ev.autor,
+          });
+        } catch {
+          respuesta = MENSAJE_ERROR;
+        }
+        await enviar(jid, respuesta);
+        await quizaSticker(jid, ev.texto, respuesta);
+        break;
+      }
+      default:
+        break; // silencio
+    }
+    if (!ev.fromMe && TIPOS_CON_RESPUESTA.has(accion.tipo)) {
+      logica.marcarRespuesta();
+    }
+  } catch (e) {
+    log(`⚠️ Error manejando un mensaje de ${jid}: ${e.message}`);
+  }
+}
+
+// ---------- Recordatorios que vencen ----------
+function revisarRecordatorios() {
+  const vencidos = recordatorios.vencer();
+  for (const rec of vencidos) {
+    const destinoOk =
+      logica.chatActivo(rec.jid) ||
+      propiosJids.has(normalizarJid(rec.jid));
+    if (!destinoOk) {
+      log(`⏰ Recordatorio descartado (chat ya no activo): ${rec.jid} · «${rec.texto}»`);
+      continue;
+    }
+    enviar(rec.jid, `⏰ ¡Recordatorio! ${rec.texto}`)
+      .then(() => log(`⏰ Recordatorio disparado en ${rec.jid}: «${rec.texto}»`))
+      .catch((e) => log(`⚠️ No se pudo disparar el recordatorio: ${e.message}`));
+  }
+}
+
+// ---------- Salida a internet ----------
+// Esta máquina sale a internet SOLO a través de un proxy HTTP (variables
+// https_proxy / http_proxy del entorno). El WebSocket de Baileys (la
+// librería «ws») NO usa esas variables por su cuenta: sin agente, la
+// conexión sale «directa» hacia la IP que resuelve el DNS del entorno y
+// muere en el TLS, y WhatsApp corta en bucle con 408 mientras el
+// requestPairingCode cae con «Connection Closed». Por eso se construye
+// un agente CONNECT desde el entorno y se le pasa a Baileys, que lo
+// aplica al WebSocket (y a sus descargas con fetchAgent).
+const PROXY_URL =
+  process.env.https_proxy ||
+  process.env.HTTPS_PROXY ||
+  process.env.http_proxy ||
+  process.env.HTTP_PROXY ||
+  '';
+const proxyAgent = PROXY_URL ? new HttpsProxyAgent(PROXY_URL) : undefined;
+
+// ---------- Código de emparejamiento ----------
+// Se pide cuando el socket ya está en estado «connecting» (pedirlo antes
+// de tiempo es la causa clásica del «Connection Closed»). Si falla, se
+// reintenta con esperas mientras ESE socket siga vivo; si la conexión
+// cae y se reconecta, el nuevo socket vuelve a pedirlo. Cuando WhatsApp
+// acepta, el código se muestra UNA vez y caduca a los pocos minutos.
+async function pedirCodigo(miSock) {
+  if (codigoEnCurso || codigoEntregado || yaRegistrado()) return;
+  codigoEnCurso = true;
+  try {
+    for (let intento = 1; intento <= 8; intento++) {
+      if (sock !== miSock || yaRegistrado()) return;
+      try {
+        const code = await miSock.requestPairingCode(WA_NUMBER);
+        const bonito = code.match(/.{1,4}/g)?.join('-') || code;
+        codigoEntregado = true;
+        // La página web del servicio (Render) muestra este código:
+        // es el canal acordado para entregarlo.
+        codigoVigente = bonito;
+        codigoGeneradoEn = new Date();
+        console.log('\n==================================================');
+        console.log(`🔑 CÓDIGO DE EMPAREJAMIENTO DE ROCK: ${bonito}`);
+        console.log('En el teléfono de Daniel: WhatsApp → Ajustes →');
+        console.log('Dispositivos vinculados → Vincular un dispositivo →');
+        console.log('«Vincular con número de teléfono» y escribe el código.');
+        console.log('==================================================\n');
+        log('🔑 Código de emparejamiento mostrado por consola.');
+        return;
+      } catch (e) {
+        log(
+          `⚠️ Intento ${intento} de pedir el código falló: ${e.message}`,
+        );
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+    log('⚠️ No se pudo obtener el código tras varios intentos.');
+  } finally {
+    codigoEnCurso = false;
+  }
+}
+
+// ---------- Conexión ----------
+async function iniciar() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  let version;
+  try {
+    ({ version } = await fetchLatestBaileysVersion());
+  } catch {
+    // Sin versión remota, Baileys usa la suya por defecto.
+  }
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+    // Browser estándar de la propia librería: con la vinculación por
+    // código, WhatsApp rechaza/corta sesiones con descripciones de
+    // navegador inventadas; Ubuntu+Chrome es la combinación probada.
+    browser: Browsers.ubuntu('Chrome'),
+    agent: proxyAgent,
+    fetchAgent: proxyAgent,
+    syncFullHistory: false,
+  });
+  sock.ev.on('creds.update', async () => {
+    try {
+      await saveCreds();
+    } catch {
+      // Si guardar las credenciales falla, el respaldo no tiene
+      // sentido todavía; Baileys lo reintentará en el próximo evento.
+      return;
+    }
+    // Respaldo con freno interno (máx. 1 subida cada 2 min).
+    respaldo.guardar(AUTH_DIR).catch(() => {});
+  });
+
+  sock.ev.on('connection.update', (u) => {
+    const { connection, lastDisconnect } = u;
+    if (connection === 'connecting' && !yaRegistrado()) {
+      pedirCodigo(sock).catch((e) =>
+        log(`Error pidiendo el código: ${e.message}`),
+      );
+    }
+    if (connection === 'open') {
+      intentosReconexion = 0;
+      vinculado = true;
+      codigoVigente = null;
+      codigoGeneradoEn = null;
+      registrarPropios();
+      log(`✅ Rock conectado como ${sock.user?.id || ''}`);
+      if (!habiaSesionAlArrancar) {
+        // Primera vinculación: el respaldo se guarda SIN freno.
+        habiaSesionAlArrancar = true;
+        respaldo.guardarForzado(AUTH_DIR).catch(() => {});
+      }
+      sock
+        .groupFetchAllParticipating()
+        .then((grupos) => {
+          for (const g of Object.values(grupos)) {
+            if (g.subject) directorio.registrar(g.id, g.subject);
+          }
+        })
+        .catch(() => {});
+    }
+    if (connection === 'close') {
+      vinculado = false;
+      const code = lastDisconnect?.error?.output?.statusCode;
+      const cerrado = code === DisconnectReason.loggedOut;
+      log(
+        `🔌 Conexión cerrada (código ${code})${cerrado ? ' — sesión cerrada por WhatsApp' : ' — reconectando…'}`,
+      );
+      if (cerrado) {
+        console.error(
+          'La sesión se cerró (loggedOut). Borra la carpeta «auth» y vuelve a vincular con el código.',
+        );
+        process.exit(1);
+      }
+      // Backoff exponencial (3s → 6s → 12s… tope 30s): nada de bucles
+      // agresivos contra WhatsApp. El contador se reinicia al conectar.
+      const espera =
+        code === DisconnectReason.restartRequired
+          ? 500
+          : Math.min(30_000, 3000 * 2 ** intentosReconexion);
+      intentosReconexion++;
+      setTimeout(
+        () => iniciar().catch((e) => log(`Error al reconectar: ${e.message}`)),
+        espera,
+      );
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const m of messages) {
+      manejarMensaje(m).catch((e) => log(`Error: ${e.message}`));
+    }
+  });
+  sock.ev.on('chats.upsert', (chats) => {
+    for (const c of chats) if (c.id && c.name) directorio.registrar(c.id, c.name);
+  });
+  sock.ev.on('chats.update', (chats) => {
+    for (const c of chats) if (c.id && c.name) directorio.registrar(c.id, c.name);
+  });
+  sock.ev.on('contacts.upsert', (contactos) => {
+    for (const c of contactos) {
+      const nombre = c.name || c.notify || c.verifiedName;
+      if (c.id && nombre) directorio.registrar(c.id, nombre);
+    }
+  });
+  sock.ev.on('contacts.update', (contactos) => {
+    for (const c of contactos) {
+      const nombre = c.name || c.notify || c.verifiedName;
+      if (c.id && nombre) directorio.registrar(c.id, nombre);
+    }
+  });
+}
+
+// ---------- Arranque ----------
+async function principal() {
+  // 1) Si hay respaldo en GitHub y no hay sesión local, se restaura
+  //    ANTES de que Baileys lea la carpeta «auth».
+  await respaldo.restaurar(AUTH_DIR);
+  habiaSesionAlArrancar = yaRegistrado();
+
+  // 2) Sin sesión y sin número no hay forma de pedir el código.
+  if (!yaRegistrado() && !WA_NUMBER) {
+    console.error(
+      [
+        '',
+        '❌ FALTA EL NÚMERO (WA_NUMBER)',
+        'Rock aún no está vinculado a ninguna cuenta y no sé a qué número',
+        'pedir el código de emparejamiento.',
+        '',
+        'Define WA_NUMBER con el número de Daniel (solo dígitos, con código',
+        'de país, ej. 53XXXXXXXX) en el archivo .env de este proyecto o en',
+        'el entorno, y vuelve a arrancar.',
+        '',
+        'Con el lanzador de la bóveda:  node run_vault.js',
+        '(las claves de los modelos salen de la bóveda; WA_NUMBER va en el .env).',
+        'En Render se arranca con «node bot.js» y todo va en el entorno.',
+        '',
+      ].join('\n'),
+    );
+    process.exit(1);
+  }
+
+  // 3) Servidor web (Render lo exige en PORT; también entrega el
+  //    código de emparejamiento en su página). En local, sin PORT,
+  //    no se levanta y nada cambia.
+  const puerto = parseInt(process.env.PORT || '', 10);
+  if (puerto) {
+    iniciarServidorWeb({
+      puerto,
+      log,
+      obtenerEstado: () => ({
+        vinculado,
+        codigo: codigoVigente,
+        codigoEn: codigoGeneradoEn,
+      }),
+    });
+    // El plan gratis de Render duerme el servicio si no recibe
+    // visitas; Rock se visita a sí mismo por su URL pública (Render
+    // la deja en RENDER_EXTERNAL_URL) para seguir despierto.
+    const urlPublica = process.env.RENDER_EXTERNAL_URL;
+    if (urlPublica) {
+      setInterval(
+        () => fetch(urlPublica).catch(() => {}),
+        10 * 60 * 1000,
+      );
+      log('🌐 Auto-visita activada: Rock se mantiene despierto en Render.');
+    }
+  }
+
+  setInterval(revisarRecordatorios, 20_000);
+  await iniciar();
+}
+
+// Apagado limpio (Render manda SIGTERM al reiniciar/redesplegar):
+// último respaldo, sin freno, y a salir.
+let apagando = false;
+async function apagar(senal) {
+  if (apagando) return;
+  apagando = true;
+  log(`🛑 Señal ${senal}: guardando el respaldo antes de salir…`);
+  try {
+    await Promise.race([
+      respaldo.guardarForzado(AUTH_DIR),
+      new Promise((r) => setTimeout(r, 8000)),
+    ]);
+  } catch {
+    // Se sale igual: el respaldo es una red, no un candado.
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', () => apagar('SIGTERM'));
+process.on('SIGINT', () => apagar('SIGINT'));
+
+principal().catch((e) => {
+  log(`Error fatal al iniciar: ${e.message}`);
+  process.exit(1);
+});

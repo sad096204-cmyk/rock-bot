@@ -1,0 +1,11 @@
+{
+  "encendido": true,
+  "limite_respuestas_por_hora": 60,
+  "espera_min_ms": 1000,
+  "espera_max_ms": 3000,
+  "buffer_max_por_chat": 200,
+  "contexto_mensajes": 12,
+  "chats": {},
+  "ias_conocidas": {},
+  "saludos_ia": {}
+}

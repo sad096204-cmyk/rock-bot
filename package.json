@@ -1,0 +1,19 @@
+{
+  "name": "whatsapp-bot-rock",
+  "version": "1.0.0",
+  "description": "ROCK — auto-bot de WhatsApp de Daniel: se vincula a su propia cuenta como dispositivo vinculado (Baileys) y responde solo donde él lo activa.",
+  "type": "module",
+  "main": "bot.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.1",
+    "https-proxy-agent": "^9.1.0",
+    "pino": "^10.4.0"
+  }
+}
