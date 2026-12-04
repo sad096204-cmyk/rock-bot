@@ -30,6 +30,12 @@ import {
   ROCK_BACKUP_KEY,
 } from './config.js';
 import { GestorRespaldo } from './respaldo.js';
+import {
+  sesionRegistrada,
+  limpiarSesionInvalida,
+  manejarSesionCerrada,
+  GestorCodigoEmparejamiento,
+} from './sesion.js';
 import { iniciarServidorWeb } from './servidor-web.js';
 import { LogicaRock } from './logica.js';
 import { guardarRelevo } from './relevo.js';
@@ -116,26 +122,19 @@ const recordatorios = new GestorRecordatorios();
 const ultimosStickers = new Map();
 
 let sock = null;
-let codigoEnCurso = false;
-let codigoEntregado = false;
 let intentosReconexion = 0;
 // Estado para la página web (servidor-web.js) y para el respaldo.
 let vinculado = false;
-let codigoVigente = null;
-let codigoGeneradoEn = null;
+// El código de emparejamiento (turno, vigente, caducidad) vive en su
+// gestor: ver sesion.js. Tras un cierre sin vinculación, el código
+// muerto se descarta y el siguiente intento genera uno nuevo.
+const gestorCodigo = new GestorCodigoEmparejamiento();
 let habiaSesionAlArrancar = false;
 const propiosJids = new Set();
 const idsVistos = new Set();
 
 function yaRegistrado() {
-  try {
-    const creds = JSON.parse(
-      fs.readFileSync(path.join(AUTH_DIR, 'creds.json'), 'utf8'),
-    );
-    return !!creds.registered;
-  } catch {
-    return false;
-  }
+  return sesionRegistrada(AUTH_DIR);
 }
 
 function registrarPropios() {
@@ -590,21 +589,22 @@ const proxyAgent = PROXY_URL ? new HttpsProxyAgent(PROXY_URL) : undefined;
 // de tiempo es la causa clásica del «Connection Closed»). Si falla, se
 // reintenta con esperas mientras ESE socket siga vivo; si la conexión
 // cae y se reconecta, el nuevo socket vuelve a pedirlo. Cuando WhatsApp
-// acepta, el código se muestra UNA vez y caduca a los pocos minutos.
+// acepta, el código se muestra y caduca a los pocos minutos; si la
+// conexión muere antes de usarlo, el gestor lo descarta (ver sesion.js)
+// y el siguiente intento genera uno NUEVO — la página web nunca enseña
+// un código muerto.
 async function pedirCodigo(miSock) {
-  if (codigoEnCurso || codigoEntregado || yaRegistrado()) return;
-  codigoEnCurso = true;
+  if (!gestorCodigo.puedePedir(miSock, yaRegistrado())) return;
+  gestorCodigo.tomarTurno(miSock);
   try {
     for (let intento = 1; intento <= 8; intento++) {
       if (sock !== miSock || yaRegistrado()) return;
       try {
         const code = await miSock.requestPairingCode(WA_NUMBER);
         const bonito = code.match(/.{1,4}/g)?.join('-') || code;
-        codigoEntregado = true;
         // La página web del servicio (Render) muestra este código:
         // es el canal acordado para entregarlo.
-        codigoVigente = bonito;
-        codigoGeneradoEn = new Date();
+        gestorCodigo.registrarCodigo(bonito);
         console.log('\n==================================================');
         console.log(`🔑 CÓDIGO DE EMPAREJAMIENTO DE ROCK: ${bonito}`);
         console.log('En el teléfono de Daniel: WhatsApp → Ajustes →');
@@ -622,7 +622,7 @@ async function pedirCodigo(miSock) {
     }
     log('⚠️ No se pudo obtener el código tras varios intentos.');
   } finally {
-    codigoEnCurso = false;
+    gestorCodigo.liberarTurno(miSock);
   }
 }
 
@@ -670,8 +670,7 @@ async function iniciar() {
     if (connection === 'open') {
       intentosReconexion = 0;
       vinculado = true;
-      codigoVigente = null;
-      codigoGeneradoEn = null;
+      gestorCodigo.alVincular();
       registrarPropios();
       log(`✅ Rock conectado como ${sock.user?.id || ''}`);
       if (!habiaSesionAlArrancar) {
@@ -690,15 +689,20 @@ async function iniciar() {
     }
     if (connection === 'close') {
       vinculado = false;
+      // Si había un código esperando y no hubo vinculación, ese código
+      // murió con la conexión: se descarta para que el próximo intento
+      // genere uno nuevo y la web no enseñe uno caducado.
+      gestorCodigo.alCerrarConexion();
       const code = lastDisconnect?.error?.output?.statusCode;
       const cerrado = code === DisconnectReason.loggedOut;
       log(
         `🔌 Conexión cerrada (código ${code})${cerrado ? ' — sesión cerrada por WhatsApp' : ' — reconectando…'}`,
       );
       if (cerrado) {
-        console.error(
-          'La sesión se cerró (loggedOut). Borra la carpeta «auth» y vuelve a vincular con el código.',
-        );
+        // La carpeta «auth» se borra AQUÍ, antes de salir: en Render
+        // el disco sobrevive al proceso y, si el estado muerto se
+        // quedara, el rearranque volvería a tropezar con él en bucle.
+        manejarSesionCerrada(AUTH_DIR, log);
         process.exit(1);
       }
       // Backoff exponencial (3s → 6s → 12s… tope 30s): nada de bucles
@@ -742,6 +746,14 @@ async function iniciar() {
 
 // ---------- Arranque ----------
 async function principal() {
+  // 0) Si la carpeta «auth» trae un estado a medio vincular de un
+  //    intento anterior (hay archivos pero la sesión no está
+  //    registrada), se elimina: ese estado jamás se vuelve sesión
+  //    sana y WhatsApp lo cerraría con 401 en bucle. Esto va ANTES
+  //    del respaldo: si hay respaldo válido en GitHub, se restaura
+  //    sobre la carpeta ya limpia.
+  limpiarSesionInvalida(AUTH_DIR, log);
+
   // 1) Si hay respaldo en GitHub y no hay sesión local, se restaura
   //    ANTES de que Baileys lea la carpeta «auth».
   await respaldo.restaurar(AUTH_DIR);
@@ -777,11 +789,7 @@ async function principal() {
     iniciarServidorWeb({
       puerto,
       log,
-      obtenerEstado: () => ({
-        vinculado,
-        codigo: codigoVigente,
-        codigoEn: codigoGeneradoEn,
-      }),
+      obtenerEstado: () => gestorCodigo.estadoWeb(vinculado),
     });
     // El plan gratis de Render duerme el servicio si no recibe
     // visitas; Rock se visita a sí mismo por su URL pública (Render

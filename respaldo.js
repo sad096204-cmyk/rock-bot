@@ -183,16 +183,33 @@ export class GestorRespaldo {
     this.log = log;
     this.ahora = ahora;
     this.minIntervaloMs = minIntervaloMs;
-    this.clave = clave || '';
+    // Recorte defensivo: un valor pegado en un formulario web puede
+    // traer espacios invisibles y eso lo vuelve «ausente» en la
+    // práctica (un token con espacios no autentica en GitHub).
+    const repoLimpio = String(repo || '').trim();
+    const tokenLimpio = String(token || '').trim();
+    this.clave = String(clave || '').trim();
     this.cliente =
-      cliente || (repo && token ? crearClienteGitHub({ repo, token, fetchImpl }) : null);
+      cliente ||
+      (repoLimpio && tokenLimpio
+        ? crearClienteGitHub({ repo: repoLimpio, token: tokenLimpio, fetchImpl })
+        : null);
     this.habilitado = Boolean(this.cliente && this.clave);
     this.ultimaSubida = 0;
     this.pendiente = false;
     this.subiendo = false;
     if (!this.habilitado) {
+      // El aviso nombra la variable EXACTA que falta (nunca su valor):
+      // con «falta alguna de las tres» no hay forma de saber cuál
+      // casilla del formulario quedó vacía o mal pegada.
+      const faltan = [];
+      if (!cliente) {
+        if (!repoLimpio) faltan.push('GITHUB_REPO');
+        if (!tokenLimpio) faltan.push('GITHUB_TOKEN');
+      }
+      if (!this.clave) faltan.push('ROCK_BACKUP_KEY');
       this.log(
-        '💾 Respaldo de sesión NO configurado (faltan GITHUB_REPO, GITHUB_TOKEN o ROCK_BACKUP_KEY): Rock funciona sin respaldo; si el disco se borra habrá que vincular de nuevo.',
+        `💾 Respaldo de sesión NO configurado (falta: ${faltan.join(', ')}): Rock funciona sin respaldo; si el disco se borra habrá que vincular de nuevo.`,
       );
     }
   }

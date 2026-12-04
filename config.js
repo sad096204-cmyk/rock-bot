@@ -47,19 +47,22 @@ function cargarEnvLocal() {
 cargarEnvLocal();
 
 // --- Secretos y ajustes de conexión (variables de entorno) ---
+// Todo secreto pasa por «.trim()»: en los formularios web (Render) un
+// valor pegado puede traer espacios o saltos de línea invisibles, y un
+// token con un espacio al final es un token que no funciona.
 export const WA_NUMBER = (process.env.WA_NUMBER || '').replace(/\D/g, '');
-export const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
-export const COHERE_API_KEY = process.env.COHERE_API_KEY || '';
+export const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+export const COHERE_API_KEY = (process.env.COHERE_API_KEY || '').trim();
 // Token de la API de GitHub: SOLO para el respaldo de la sesión.
-export const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
+export const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || '').trim();
 // Clave de GitHub Models (el cerebro). En Render va en su propia
 // variable; en local, la bóveda la entrega como «GITHUB_TOKEN» y se
 // usa como reserva.
 export const GITHUB_MODELS_TOKEN =
-  process.env.GITHUB_MODELS_TOKEN || GITHUB_TOKEN || '';
+  (process.env.GITHUB_MODELS_TOKEN || '').trim() || GITHUB_TOKEN || '';
 // Respaldo cifrado de la sesión en GitHub (ver respaldo.js).
 export const GITHUB_REPO = (process.env.GITHUB_REPO || '').trim();
-export const ROCK_BACKUP_KEY = process.env.ROCK_BACKUP_KEY || '';
+export const ROCK_BACKUP_KEY = (process.env.ROCK_BACKUP_KEY || '').trim();
 export const PROVIDER_TIMEOUT =
   parseInt(process.env.PROVIDER_TIMEOUT || '60', 10) * 1000;
 
