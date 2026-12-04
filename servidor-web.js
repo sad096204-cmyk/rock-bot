@@ -6,8 +6,10 @@
 //
 // Una sola ruta pública: GET /
 //   - Rock vinculado → «Rock en línea 🤖»
-//   - Pendiente → el código de emparejamiento vigente, en grande,
-//     con su hora de generación y los pasos para teclearlo.
+//   - Pendiente con código → el código de emparejamiento vigente, en
+//     grande, con su hora de generación y los pasos para teclearlo.
+//   - Pendiente en enfriamiento → aviso de la espera entre intentos
+//     (sin código: los códigos de intentos fallidos están muertos).
 // Cualquier otra ruta: 404, sin datos.
 
 import http from 'node:http';
@@ -31,7 +33,12 @@ const ESTILO = `
   .tenue { color: #8696a0; }
 `;
 
-export function paginaRock({ vinculado = false, codigo = null, codigoEn = null } = {}) {
+export function paginaRock({
+  vinculado = false,
+  codigo = null,
+  codigoEn = null,
+  enfriamientoHasta = null,
+} = {}) {
   let cuerpo;
   if (vinculado) {
     cuerpo = `
@@ -51,6 +58,18 @@ export function paginaRock({ vinculado = false, codigo = null, codigoEn = null }
          Vincular un dispositivo → «Vincular con número de teléfono» y
          escribe este código.</p>
       <p class="tenue">Si el código caducó, recarga la página: Rock pedirá uno nuevo al reconectar.</p>`;
+  } else if (enfriamientoHasta && new Date(enfriamientoHasta).getTime() > Date.now()) {
+    const hora = new Date(enfriamientoHasta).toLocaleString('es', { hour12: false });
+    cuerpo = `
+      <h1>Rock está en enfriamiento ⏳</h1>
+      <p>El último intento de vinculación no salió y WhatsApp frena los
+         intentos cuando se piden muchos códigos seguidos, así que Rock
+         está esperando antes de pedir otro.</p>
+      <p>Próximo intento: alrededor de las <strong>${escaparHtml(hora)}</strong>.</p>
+      <p class="tenue">No hay código válido ahora mismo (los de los intentos
+         fallidos ya no sirven). Cuando el código nuevo salga, aparecerá en
+         esta misma página: ten WhatsApp listo en «Vincular con número de
+         teléfono» y escríbelo enseguida.</p>`;
   } else {
     cuerpo = `
       <h1>Rock está pendiente de vinculación</h1>
@@ -70,7 +89,7 @@ export function paginaRock({ vinculado = false, codigo = null, codigoEn = null }
 
 /**
  * Crea (sin escuchar todavía) el servidor. «obtenerEstado» devuelve
- * { vinculado, codigo, codigoEn } en cada petición.
+ * { vinculado, codigo, codigoEn, enfriamientoHasta } en cada petición.
  */
 export function crearServidorWeb(obtenerEstado) {
   return http.createServer((req, res) => {
