@@ -35,6 +35,8 @@ import {
   limpiarSesionInvalida,
   manejarSesionCerrada,
   GestorCodigoEmparejamiento,
+  GestorEnfriamiento,
+  decidirTrasCierre,
 } from './sesion.js';
 import { iniciarServidorWeb } from './servidor-web.js';
 import { LogicaRock } from './logica.js';
@@ -49,6 +51,7 @@ import { animoDelTexto, tocaSticker, rutaSticker } from './stickers.js';
 import { normalizarJid, normalizarTexto, jidUsuario } from './util.js';
 
 const AUTH_DIR = path.join(BASE_DIR, 'auth');
+const ENFRIAMIENTO_PATH = path.join(BASE_DIR, 'enfriamiento.json');
 const LOG_PATH = path.join(BASE_DIR, 'bot.log');
 const DIR_DIRECTORIO = path.join(BASE_DIR, 'directorio.json');
 const ARRANQUE = Date.now();
@@ -129,6 +132,19 @@ let vinculado = false;
 // gestor: ver sesion.js. Tras un cierre sin vinculación, el código
 // muerto se descarta y el siguiente intento genera uno nuevo.
 const gestorCodigo = new GestorCodigoEmparejamiento();
+// Enfriamiento entre intentos de vinculación (ver sesion.js): tras un
+// intento fallido se espera EN PROCESO — 15 min, y el doble tras cada
+// fallo seguido — antes de pedir otro código. La marca persiste en
+// «enfriamiento.json»: un rearranque del proceso no la borra.
+const enfriamiento = new GestorEnfriamiento({
+  rutaArchivo: ENFRIAMIENTO_PATH,
+  log,
+});
+let temporizadorEnfriamiento = null;
+// Sockets cuya conexión ya se cerró: pedirCodigo deja de reintentar
+// sobre un socket muerto en vez de quemar intentos contra nada.
+// WeakSet: los sockets muertos los recoge el GC solos.
+const socketsCerrados = new WeakSet();
 let habiaSesionAlArrancar = false;
 const propiosJids = new Set();
 const idsVistos = new Set();
@@ -584,6 +600,34 @@ const PROXY_URL =
   '';
 const proxyAgent = PROXY_URL ? new HttpsProxyAgent(PROXY_URL) : undefined;
 
+// ---------- Enfriamiento entre intentos de vinculación ----------
+// Cuando un intento de vinculación muere sin llegar a «open», NO se
+// reintenta enseguida ni se sale del proceso: se programa el próximo
+// intento para cuando se cumpla el enfriamiento del gestor (15 min
+// tras el primer fallo, y creciendo). El servidor web sigue vivo
+// durante la espera y su página muestra el estado de enfriamiento.
+function programarReintentoTrasEnfriamiento() {
+  if (temporizadorEnfriamiento) return; // Ya hay un reintento en hora.
+  const restante = enfriamiento.restanteMs();
+  const cuando = enfriamiento.proximoIntentoEn();
+  log(
+    `⏳ En enfriamiento: próximo intento de vinculación en ~${Math.max(1, Math.ceil(restante / 60_000))} min` +
+      `${cuando ? ` (sobre las ${cuando.toLocaleString('es', { hour12: false })})` : ''}. ` +
+      'La página web muestra este estado; no se pedirá ningún código hasta entonces.',
+  );
+  temporizadorEnfriamiento = setTimeout(() => {
+    temporizadorEnfriamiento = null;
+    if (vinculado || yaRegistrado()) return;
+    // El estado a medio vincular que dejó el intento fallido se
+    // limpia antes de crear el socket nuevo (ver sesion.js).
+    limpiarSesionInvalida(AUTH_DIR, log);
+    log('🧊 Enfriamiento cumplido: nuevo intento de vinculación.');
+    iniciar().catch((e) =>
+      log(`Error al reintentar tras el enfriamiento: ${e.message}`),
+    );
+  }, Math.max(restante, 0));
+}
+
 // ---------- Código de emparejamiento ----------
 // Se pide cuando el socket ya está en estado «connecting» (pedirlo antes
 // de tiempo es la causa clásica del «Connection Closed»). Si falla, se
@@ -592,13 +636,17 @@ const proxyAgent = PROXY_URL ? new HttpsProxyAgent(PROXY_URL) : undefined;
 // acepta, el código se muestra y caduca a los pocos minutos; si la
 // conexión muere antes de usarlo, el gestor lo descarta (ver sesion.js)
 // y el siguiente intento genera uno NUEVO — la página web nunca enseña
-// un código muerto.
+// un código muerto. Y si estamos en enfriamiento, ni se intenta: pedir
+// códigos sin parar es lo que mantiene caliente el freno de WhatsApp.
 async function pedirCodigo(miSock) {
+  if (enfriamiento.enEnfriamiento()) return;
   if (!gestorCodigo.puedePedir(miSock, yaRegistrado())) return;
   gestorCodigo.tomarTurno(miSock);
   try {
     for (let intento = 1; intento <= 8; intento++) {
-      if (sock !== miSock || yaRegistrado()) return;
+      if (sock !== miSock || yaRegistrado() || socketsCerrados.has(miSock)) {
+        return;
+      }
       try {
         const code = await miSock.requestPairingCode(WA_NUMBER);
         const bonito = code.match(/.{1,4}/g)?.join('-') || code;
@@ -620,7 +668,19 @@ async function pedirCodigo(miSock) {
         await new Promise((r) => setTimeout(r, 5000));
       }
     }
+    // El socket siguió vivo pero WhatsApp no entregó ningún código:
+    // el intento cuenta como fallido y se entra en enfriamiento (el
+    // cierre del socket lo confirmará, pero ya no se re-registra).
     log('⚠️ No se pudo obtener el código tras varios intentos.');
+    if (!yaRegistrado() && !enfriamiento.enEnfriamiento()) {
+      enfriamiento.registrarFallo('sin código tras varios intentos');
+    }
+    try {
+      miSock.end(new Error('Sin código: a enfriar.'));
+    } catch {
+      // Si ni cerrar se puede, el temporizador manda igual.
+    }
+    programarReintentoTrasEnfriamiento();
   } finally {
     gestorCodigo.liberarTurno(miSock);
   }
@@ -648,6 +708,10 @@ async function iniciar() {
     fetchAgent: proxyAgent,
     syncFullHistory: false,
   });
+  // Los eventos de ESTE socket se refieren a él, no al global: si una
+  // reconexión ya creó otro, los cierres tardíos del viejo no deben
+  // contar como fallos del intento nuevo.
+  const miSock = sock;
   sock.ev.on('creds.update', async () => {
     try {
       await saveCreds();
@@ -663,14 +727,20 @@ async function iniciar() {
   sock.ev.on('connection.update', (u) => {
     const { connection, lastDisconnect } = u;
     if (connection === 'connecting' && !yaRegistrado()) {
-      pedirCodigo(sock).catch((e) =>
-        log(`Error pidiendo el código: ${e.message}`),
-      );
+      // En enfriamiento no se pide nada: el temporizador ya traerá el
+      // próximo intento cuando toque.
+      if (!enfriamiento.enEnfriamiento()) {
+        pedirCodigo(miSock).catch((e) =>
+          log(`Error pidiendo el código: ${e.message}`),
+        );
+      }
     }
     if (connection === 'open') {
       intentosReconexion = 0;
       vinculado = true;
       gestorCodigo.alVincular();
+      // Vinculación lograda: la racha de fallos se olvida.
+      enfriamiento.limpiar();
       registrarPropios();
       log(`✅ Rock conectado como ${sock.user?.id || ''}`);
       if (!habiaSesionAlArrancar) {
@@ -688,25 +758,54 @@ async function iniciar() {
         .catch(() => {});
     }
     if (connection === 'close') {
-      vinculado = false;
-      // Si había un código esperando y no hubo vinculación, ese código
-      // murió con la conexión: se descarta para que el próximo intento
-      // genere uno nuevo y la web no enseñe uno caducado.
-      gestorCodigo.alCerrarConexion();
+      // Cierre tardío de un socket ya reemplazado por otro que además
+      // ya conectó: se ignora, no debe tocar la sesión sana.
+      if (miSock !== sock && vinculado) return;
+      socketsCerrados.add(miSock);
+      if (sock === miSock) {
+        vinculado = false;
+        // Si había un código esperando y no hubo vinculación, ese
+        // código murió con la conexión: se descarta para que el
+        // próximo intento genere uno nuevo y la web no enseñe uno
+        // caducado. (Solo el socket vigente descarta: un cierre tardío
+        // de un socket viejo no toca el código del nuevo.)
+        gestorCodigo.alCerrarConexion();
+      }
       const code = lastDisconnect?.error?.output?.statusCode;
       const cerrado = code === DisconnectReason.loggedOut;
       log(
-        `🔌 Conexión cerrada (código ${code})${cerrado ? ' — sesión cerrada por WhatsApp' : ' — reconectando…'}`,
+        `🔌 Conexión cerrada (código ${code})${cerrado ? ' — sesión cerrada por WhatsApp' : ''}`,
       );
-      if (cerrado) {
-        // La carpeta «auth» se borra AQUÍ, antes de salir: en Render
-        // el disco sobrevive al proceso y, si el estado muerto se
-        // quedara, el rearranque volvería a tropezar con él en bucle.
-        manejarSesionCerrada(AUTH_DIR, log);
-        process.exit(1);
+      // El plan lo decide sesion.js (función pura, probada): ante
+      // loggedOut o un intento de vinculación fallido se limpia la
+      // sesión y se entra en ENFRIAMIENTO en proceso. Salir del
+      // proceso (lo de antes) hacía que Render rearrancara al
+      // instante y la racha de intentos mantuviera caliente el freno
+      // anti-abuso de WhatsApp.
+      const plan = decidirTrasCierre({ registrado: yaRegistrado(), cerrado });
+      if (plan.limpiarSesion) {
+        if (cerrado) {
+          manejarSesionCerrada(AUTH_DIR, log);
+        } else {
+          limpiarSesionInvalida(AUTH_DIR, log);
+        }
       }
-      // Backoff exponencial (3s → 6s → 12s… tope 30s): nada de bucles
-      // agresivos contra WhatsApp. El contador se reinicia al conectar.
+      if (plan.enfriar) {
+        // Un mismo intento solo cuenta un fallo: si el enfriamiento
+        // ya está corriendo (lo abrió pedirCodigo al agotar sus
+        // reintentos, o un cierre gemelo de este mismo socket), no se
+        // vuelve a registrar.
+        if (!enfriamiento.enEnfriamiento()) {
+          enfriamiento.registrarFallo(
+            cerrado ? 'loggedOut' : `cierre ${code} sin vincular`,
+          );
+        }
+        programarReintentoTrasEnfriamiento();
+        return;
+      }
+      // Sesión registrada y cierre transitorio: reconexión normal con
+      // backoff exponencial (3s → 6s → 12s… tope 30s). El contador se
+      // reinicia al conectar.
       const espera =
         code === DisconnectReason.restartRequired
           ? 500
@@ -789,7 +888,10 @@ async function principal() {
     iniciarServidorWeb({
       puerto,
       log,
-      obtenerEstado: () => gestorCodigo.estadoWeb(vinculado),
+      obtenerEstado: () => ({
+        ...gestorCodigo.estadoWeb(vinculado),
+        enfriamientoHasta: enfriamiento.proximoIntentoEn(),
+      }),
     });
     // El plan gratis de Render duerme el servicio si no recibe
     // visitas; Rock se visita a sí mismo por su URL pública (Render
@@ -805,6 +907,19 @@ async function principal() {
   }
 
   setInterval(revisarRecordatorios, 20_000);
+
+  // 4) Si el proceso rearrancó en mitad de un enfriamiento (la marca
+  //    quedó persistida en «enfriamiento.json»), la espera se respeta:
+  //    no se crea ningún socket hasta que se cumpla; el temporizador
+  //    trae el intento cuando toca. Con sesión registrada, el
+  //    enfriamiento no aplica y se conecta como siempre.
+  if (!yaRegistrado() && enfriamiento.enEnfriamiento()) {
+    log(
+      '🧊 Arranque dentro de un enfriamiento anterior: se respeta la espera antes de pedir otro código.',
+    );
+    programarReintentoTrasEnfriamiento();
+    return;
+  }
   await iniciar();
 }
 

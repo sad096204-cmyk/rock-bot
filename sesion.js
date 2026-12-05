@@ -1,4 +1,5 @@
-// Higiene de la sesión de ROCK y estado del código de emparejamiento.
+// Higiene de la sesión de ROCK, estado del código de emparejamiento
+// y ENFRIAMIENTO entre intentos de vinculación.
 //
 // El problema que resuelve este módulo (visto en el registro real de
 // Render): cuando un intento de vinculación muere a mitad (la conexión
@@ -10,15 +11,28 @@
 // en un bucle eterno: arranca con la sesión inválida, WhatsApp la
 // cierra, el proceso sale, Render lo rearranca con la MISMA carpeta.
 //
+// Y hay un segundo problema, visto después: aunque la sesión quede
+// LIMPIA, si cada rearranque pide otro código al instante, WhatsApp
+// activa su freno anti-abuso para el número (los dos primeros códigos
+// salieron; los siguientes morían con «Connection Closed» y 401 a los
+// dos segundos). Por eso entre intentos fallidos hay un ENFRIAMIENTO
+// largo y creciente (15 → 30 → 60… minutos) que se cumple EN PROCESO:
+// nada de salir para que Render rearranque en bucle.
+//
 // Reglas de este módulo:
 //  - Una sesión solo es válida si creds.json dice «registered: true».
 //  - Al arrancar, un estado a medio vincular se ELIMINA y se pide un
 //    código nuevo (un estado así jamás se convierte en sesión sana).
 //  - Si WhatsApp cierra la sesión (loggedOut), la carpeta se elimina
-//    ANTES de salir: el próximo arranque parte de cero.
+//    y el proceso NO sale: entra en enfriamiento y reintenta dentro
+//    del mismo proceso cuando la espera se cumple.
 //  - Tras un cierre sin vinculación, el código mostrado muere con la
 //    conexión: el siguiente intento genera uno NUEVO y la página web
 //    deja de enseñar el código muerto.
+//  - La marca del último fallo se persiste en un archivo local: en
+//    Render el disco sobrevive a los reinicios del proceso, así que
+//    un rearranque externo no regala un intento inmediato (solo un
+//    redespliegue, que crea un disco nuevo, reinicia la espera).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -144,5 +158,144 @@ export class GestorCodigoEmparejamiento {
       codigo: vinculado ? null : this.vigente,
       codigoEn: vinculado ? null : this.generadoEn,
     };
+  }
+}
+
+/**
+ * Qué hacer cuando la conexión se cierra. Función pura (sin efectos)
+ * para poder probarla: devuelve el plan y bot.js lo ejecuta.
+ *
+ *  - limpiarSesion: borrar el estado «auth» (sesión revocada o intento
+ *    fallido: ese estado jamás se convierte en sesión sana).
+ *  - enfriar: registrar el fallo en el GestorEnfriamiento y esperar
+ *    EN PROCESO antes de otro intento de vinculación.
+ *  - reconectar: reconexión normal con el backoff corto de siempre
+ *    (solo sesiones registradas con un cierre transitorio).
+ *  - salir: NUNCA en ningún plan. Salir era lo que hacía que Render
+ *    rearrancara al instante y el bucle de intentos mantuviera
+ *    caliente el freno anti-abuso de WhatsApp.
+ */
+export function decidirTrasCierre({ registrado = false, cerrado = false } = {}) {
+  if (cerrado || !registrado) {
+    // loggedOut (con o sin sesión previa) o un intento de vinculación
+    // que murió sin llegar a «open»: se limpia y se enfría.
+    return { limpiarSesion: true, enfriar: true, reconectar: false, salir: false };
+  }
+  return { limpiarSesion: false, enfriar: false, reconectar: true, salir: false };
+}
+
+/**
+ * Enfriamiento entre intentos de vinculación: tras un intento fallido
+ * (sin llegar a vincular), Rock espera un tiempo largo antes de pedir
+ * otro código, y la espera CRECE con cada fallo consecutivo:
+ * 15 min → 30 → 60 → 120 → 240 (tope de 4 h). Pedir códigos sin parar
+ * es lo que mantiene activo el freno anti-abuso de WhatsApp.
+ *
+ * El estado (cuántos fallos van y hasta cuándo dura la espera) se
+ * persiste en «rutaArchivo» (JSON) si se le da una: en Render el disco
+ * sobrevive a los reinicios del proceso, así que un rearranque externo
+ * no pierde el enfriamiento. Un REDESPLIEGUE sí crea un disco nuevo y
+ * la espera se pierde — queda documentado en el LEEME.
+ *
+ * «ahora» es inyectable para probar con un reloj simulado.
+ */
+export class GestorEnfriamiento {
+  constructor({
+    rutaArchivo = null,
+    ahora = () => Date.now(),
+    log = () => {},
+    baseMs = 15 * 60_000,
+    topeMs = 4 * 60 * 60_000,
+  } = {}) {
+    this.rutaArchivo = rutaArchivo;
+    this.ahora = ahora;
+    this.log = log;
+    this.baseMs = baseMs;
+    this.topeMs = topeMs;
+    this.fallos = 0;
+    this.proximoIntentoEnMs = 0;
+    this._cargar();
+  }
+
+  /** Duración de la espera tras el fallo número «fallos» (1, 2, 3…). */
+  duracionPara(fallos) {
+    return Math.min(this.baseMs * 2 ** (Math.max(1, fallos) - 1), this.topeMs);
+  }
+
+  /**
+   * Anota un intento fallido y abre la espera correspondiente.
+   * Devuelve el instante (ms) del próximo intento permitido.
+   */
+  registrarFallo(motivo = '') {
+    this.fallos += 1;
+    const duracion = this.duracionPara(this.fallos);
+    this.proximoIntentoEnMs = this.ahora() + duracion;
+    this._guardar();
+    this.log(
+      `🧊 Intento de vinculación fallido${motivo ? ` (${motivo})` : ''}: ` +
+        `enfriamiento de ${Math.round(duracion / 60_000)} min antes del próximo intento ` +
+        `(fallo nº ${this.fallos}).`,
+    );
+    return this.proximoIntentoEnMs;
+  }
+
+  /** ¿Estamos dentro de la espera tras un fallo? */
+  enEnfriamiento() {
+    return this.fallos > 0 && this.ahora() < this.proximoIntentoEnMs;
+  }
+
+  /** Milisegundos que quedan de espera (0 si no hay enfriamiento). */
+  restanteMs() {
+    return this.enEnfriamiento()
+      ? Math.max(0, this.proximoIntentoEnMs - this.ahora())
+      : 0;
+  }
+
+  /** Date del próximo intento permitido, o null si no hay espera. */
+  proximoIntentoEn() {
+    return this.fallos > 0 && this.proximoIntentoEnMs > 0
+      ? new Date(this.proximoIntentoEnMs)
+      : null;
+  }
+
+  /** Vinculación lograda (o arranque limpio): se olvida la racha. */
+  limpiar() {
+    this.fallos = 0;
+    this.proximoIntentoEnMs = 0;
+    this._guardar();
+  }
+
+  _cargar() {
+    if (!this.rutaArchivo) return;
+    try {
+      const datos = JSON.parse(fs.readFileSync(this.rutaArchivo, 'utf8'));
+      if (Number.isFinite(datos?.fallos) && datos.fallos > 0) {
+        this.fallos = Math.floor(datos.fallos);
+      }
+      if (Number.isFinite(datos?.proximoIntentoEnMs) && datos.proximoIntentoEnMs > 0) {
+        this.proximoIntentoEnMs = datos.proximoIntentoEnMs;
+      }
+    } catch {
+      // Sin archivo (o ilegible): se parte de cero.
+    }
+  }
+
+  _guardar() {
+    if (!this.rutaArchivo) return;
+    try {
+      const tmp = `${this.rutaArchivo}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({
+          fallos: this.fallos,
+          proximoIntentoEnMs: this.proximoIntentoEnMs,
+        }),
+        'utf8',
+      );
+      fs.renameSync(tmp, this.rutaArchivo);
+    } catch {
+      // Si no se puede persistir, el enfriamiento en memoria sigue
+      // valiendo para este proceso.
+    }
   }
 }
